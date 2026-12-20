@@ -1,0 +1,9 @@
+{
+  "name": "force",
+  "version": "0.1.0",
+  "description": "DXGI Desktop Duplication screen capture with an OpenCV test harness",
+  "dependencies": [
+    "opencv4",
+    "spdlog"
+  ]
+}

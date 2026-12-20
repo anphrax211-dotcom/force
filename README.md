@@ -31,8 +31,20 @@ Without vcpkg, install OpenCV yourself and pass `-DOpenCV_DIR=<path to OpenCVCon
 ## Notes
 
 - Desktop Duplication only delivers a frame when something on screen changes, so on a
-  static screen `grab()` times out and returns `false`. The FPS figures count new
-  frames, not loop iterations.
-- `grab()` latency includes the wait for the next desktop frame.
+  static screen `grab()` times out and returns `false`. `grab()` also returns `false`,
+  without copying anything, when only the mouse pointer moved or when every change was
+  outside the capture region (it checks the frame's move and dirty rectangles). The
+  first frame after start-up, a recovery or `set_region()` is always delivered. The FPS
+  figures count frames in which the region changed, not loop iterations.
+- Timing is split in two: `get_last_wait_ms()` / `get_avg_wait_ms()` is the time spent
+  waiting for the desktop to produce a frame, and `get_last_copy_ms()` /
+  `get_avg_copy_ms()` is the work after it arrives (GPU copy, `Map`, BGRA to BGR
+  conversion). Neither includes recovering from a failure.
+- `set_max_fps(fps)` caps how many frames a second `grab()` returns (the harness uses
+  60). It still acquires every desktop frame and copies changed ones on the GPU, but only
+  reads back and converts the ones it returns, so each is the newest available. A change
+  held back by the cap is returned by a later call even if the screen has gone static.
+- The harness loop does not sleep: `grab()` blocks until the next desktop frame, which
+  paces the loop to the monitor's refresh rate.
 - Access loss (resolution change, full-screen apps, UAC prompts) is logged and
   recovered from automatically on later `grab()` calls.

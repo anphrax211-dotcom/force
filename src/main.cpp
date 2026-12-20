@@ -7,9 +7,6 @@
 
 #include "capture.hpp"
 
-#include <windows.h>
-#include <timeapi.h>
-
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <spdlog/spdlog.h>
@@ -23,33 +20,21 @@
 #include <memory>
 #include <sstream>
 #include <string>
-#include <thread>
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
 constexpr const char* kWindowName = "ScreenCapture test";
-constexpr int kTargetFps = 60;
-constexpr auto kFramePeriod = std::chrono::microseconds(1'000'000 / kTargetFps);
+// Most frames a second to show; 0 shows every frame in which the region
+// changed. On a faster monitor ScreenCapture still acquires every desktop
+// frame and only skips reading back the ones over the cap, so each frame
+// shown is the newest.
+constexpr double kMaxFps = 60.0;
+// How long grab() waits for a new desktop frame: about one 60 Hz frame, so
+// the window stays responsive while the screen is static.
+constexpr unsigned kGrabTimeoutMs = 16;
 constexpr std::uint64_t kFirstReportAfter = 10;
-
-// Windows sleeps in ~15.6 ms steps by default, which makes sleep_for unable
-// to hold 60 FPS. Ask for 1 ms timer resolution while the harness runs.
-class TimerResolution {
-public:
-    TimerResolution() : active_(timeBeginPeriod(1) == TIMERR_NOERROR) {}
-    ~TimerResolution() {
-        if (active_) {
-            timeEndPeriod(1);
-        }
-    }
-    TimerResolution(const TimerResolution&) = delete;
-    TimerResolution& operator=(const TimerResolution&) = delete;
-
-private:
-    bool active_;
-};
 
 std::string timestamp() {
     const auto now = std::chrono::system_clock::now();
@@ -118,17 +103,13 @@ int main() {
 
     std::unique_ptr<ScreenCapture> capture;
     try {
-        // Wait at most one frame period for a new desktop frame so the
-        // preview window stays responsive when the screen is static.
-        const auto timeout_ms = static_cast<unsigned>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(kFramePeriod).count());
-        capture = std::make_unique<ScreenCapture>(CaptureRegion{100, 100, 800, 600}, timeout_ms);
+        capture =
+            std::make_unique<ScreenCapture>(CaptureRegion{100, 100, 800, 600}, kGrabTimeoutMs);
+        capture->set_max_fps(kMaxFps);
     } catch (const std::exception& e) {
         spdlog::critical("Could not start screen capture: {}", e.what());
         return 1;
     }
-
-    const TimerResolution timer_resolution;
 
     cv::namedWindow(kWindowName, cv::WINDOW_AUTOSIZE);
     print_keys();
@@ -141,17 +122,18 @@ int main() {
     auto last_fps_report = start;
     std::uint64_t frames_at_last_report = 0;
 
+    // No sleep in this loop: grab() blocks in AcquireNextFrame until the
+    // desktop produces a frame, which paces the loop to the monitor's refresh
+    // rate. Sleeping as well would only make each frame older when it is read.
     while (true) {
-        const auto loop_start = Clock::now();
-
-        // grab() returns false when the screen has not changed; keep showing
-        // the last frame in that case.
+        // grab() returns false when the region has not changed (or the FPS cap
+        // holds the frame back); keep showing the last frame in that case.
         if (capture->grab(frame)) {
             if (!first_report_done && capture->get_frame_count() >= kFirstReportAfter) {
-                spdlog::info("After {} grabs: frame shape {}x{}x{} (rows x cols x channels), "
-                             "average capture latency {:.2f} ms",
+                spdlog::info("After {} frames: frame shape {}x{}x{} (rows x cols x channels), "
+                             "average wait {:.2f} ms, average copy {:.2f} ms",
                              capture->get_frame_count(), frame.rows, frame.cols, frame.channels(),
-                             capture->get_avg_latency_ms());
+                             capture->get_avg_wait_ms(), capture->get_avg_copy_ms());
                 first_report_done = true;
             }
         }
@@ -181,18 +163,14 @@ int main() {
                 std::chrono::duration<double>(now - last_fps_report).count();
             const double total_seconds = std::chrono::duration<double>(now - start).count();
             const std::uint64_t frames = capture->get_frame_count();
-            spdlog::info("FPS: {:.1f} (last second), {:.1f} (since start) | latency: last {:.2f} ms, "
-                         "avg {:.2f} ms",
+            spdlog::info("FPS: {:.1f} (last second), {:.1f} (since start) | wait: last {:.2f} ms, "
+                         "avg {:.2f} ms | copy: last {:.2f} ms, avg {:.2f} ms",
                          static_cast<double>(frames - frames_at_last_report) / window_seconds,
-                         capture->get_fps(total_seconds), capture->get_last_capture_ms(),
-                         capture->get_avg_latency_ms());
+                         capture->get_fps(total_seconds), capture->get_last_wait_ms(),
+                         capture->get_avg_wait_ms(), capture->get_last_copy_ms(),
+                         capture->get_avg_copy_ms());
             frames_at_last_report = frames;
             last_fps_report = now;
-        }
-
-        const auto busy = Clock::now() - loop_start;
-        if (busy < kFramePeriod) {
-            std::this_thread::sleep_for(kFramePeriod - busy);
         }
     }
 

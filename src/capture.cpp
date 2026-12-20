@@ -4,27 +4,36 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
-
-using Clock = std::chrono::steady_clock;
 
 // How long to wait before trying to set up Desktop Duplication again after it
 // failed (for example while the secure desktop of a UAC prompt is shown).
 constexpr auto kReinitBackoff = std::chrono::milliseconds(500);
 
+// set_max_fps() rejects positive caps below this: the frame interval would
+// not fit in a steady_clock duration.
+constexpr double kMinMaxFps = 0.001;
+
 unsigned hr_code(HRESULT hr) { return static_cast<unsigned>(hr); }
+
+double to_ms(std::chrono::steady_clock::duration d) {
+    return std::chrono::duration<double, std::milli>(d).count();
+}
 
 const char* dxgi_error_name(HRESULT hr) {
     switch (hr) {
         case DXGI_ERROR_ACCESS_LOST: return "DXGI_ERROR_ACCESS_LOST";
         case DXGI_ERROR_WAIT_TIMEOUT: return "DXGI_ERROR_WAIT_TIMEOUT";
         case DXGI_ERROR_INVALID_CALL: return "DXGI_ERROR_INVALID_CALL";
+        case DXGI_ERROR_MORE_DATA: return "DXGI_ERROR_MORE_DATA";
         case DXGI_ERROR_DEVICE_REMOVED: return "DXGI_ERROR_DEVICE_REMOVED";
         case DXGI_ERROR_DEVICE_RESET: return "DXGI_ERROR_DEVICE_RESET";
         case DXGI_ERROR_UNSUPPORTED: return "DXGI_ERROR_UNSUPPORTED";
@@ -40,6 +49,13 @@ const char* dxgi_error_name(HRESULT hr) {
 std::string region_to_string(const CaptureRegion& r) {
     return "{top=" + std::to_string(r.top) + ", left=" + std::to_string(r.left) +
            ", width=" + std::to_string(r.width) + ", height=" + std::to_string(r.height) + "}";
+}
+
+// Whether `rect`, in desktop image coordinates, overlaps `box`. The box is
+// clipped to the desktop, so its coordinates fit in a LONG.
+bool overlaps(const RECT& rect, const D3D11_BOX& box) {
+    return rect.left < static_cast<LONG>(box.right) && static_cast<LONG>(box.left) < rect.right &&
+           rect.top < static_cast<LONG>(box.bottom) && static_cast<LONG>(box.top) < rect.bottom;
 }
 
 // Calls ReleaseFrame for an acquired frame exactly once, on every path.
@@ -207,10 +223,31 @@ bool ScreenCapture::initialize() {
         spdlog::info("ScreenCapture: Desktop Duplication recovered");
     }
     init_failure_logged_ = false;
+    // The screen may have changed while duplication was down: deliver the
+    // first frame whatever its dirty rectangles say.
+    force_copy_ = true;
     return true;
 }
 
+bool ScreenCapture::reinitialize() {
+    const auto now = Clock::now();
+    if (now < next_init_attempt_) {
+        // Block for up to the timeout, as when waiting for a frame, instead of
+        // returning at once: a caller that loops on grab() would otherwise spin
+        // until the backoff ends.
+        std::this_thread::sleep_for(std::min<Clock::duration>(
+            next_init_attempt_ - now, std::chrono::milliseconds(timeout_ms_)));
+        if (Clock::now() < next_init_attempt_) {
+            return false;
+        }
+    }
+    return initialize();
+}
+
 void ScreenCapture::release_resources() {
+    // A frame the FPS cap was holding back goes with the staging texture; the
+    // next initialize() sets force_copy_, so the next frame replaces it.
+    staged_pending_ = false;
     staging_.Reset();
     duplication_.Reset();
     if (context_) {
@@ -283,35 +320,58 @@ bool ScreenCapture::grab(cv::Mat& out) {
         return false;
     }
 
-    const auto start = Clock::now();
-
-    if (!duplication_) {
-        if (start < next_init_attempt_ || !initialize()) {
-            return false;
-        }
+    if (!duplication_ && !reinitialize()) {
+        return false;
     }
 
+    // Timing starts here, after any reinitialization, so neither the wait
+    // nor the copy figure includes it.
+    const auto wait_start = Clock::now();
+    const UINT timeout = acquire_timeout_ms(wait_start);
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     ComPtr<IDXGIResource> desktop_resource;
-    HRESULT hr = duplication_->AcquireNextFrame(timeout_ms_, &frame_info, &desktop_resource);
+    const HRESULT hr = duplication_->AcquireNextFrame(timeout, &frame_info, &desktop_resource);
+    const auto acquired_at = Clock::now();
+    const double wait_ms = to_ms(acquired_at - wait_start);
+
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        // Normal when nothing on screen changed, so not logged as an error.
-        spdlog::debug("ScreenCapture: AcquireNextFrame timed out after {} ms (screen unchanged)",
-                      timeout_ms_);
-        return false;
+        // Normal when nothing on screen changed, so not logged as an error. A
+        // frame the FPS cap held back may be due now.
+        if (!staged_pending_) {
+            spdlog::debug(
+                "ScreenCapture: AcquireNextFrame timed out after {} ms (screen unchanged)",
+                timeout);
+        }
+        return deliver_staged(out, wait_ms, acquired_at);
     }
     if (FAILED(hr)) {
         handle_failure("AcquireNextFrame", hr);
         return false;
     }
+
+    // On a hard failure stage_frame releases everything, which clears
+    // staged_pending_, so deliver_staged returns false.
+    stage_frame(frame_info, desktop_resource, acquired_at);
+    return deliver_staged(out, wait_ms, acquired_at);
+}
+
+void ScreenCapture::stage_frame(const DXGI_OUTDUPL_FRAME_INFO& info,
+                                const ComPtr<IDXGIResource>& resource,
+                                Clock::time_point acquired_at) {
     FrameGuard frame_guard(duplication_);
 
+    // A zero LastPresentTime means only the mouse pointer changed. The pointer
+    // is not part of the desktop image, so the image is the same as before.
+    if (info.LastPresentTime.QuadPart == 0 && !force_copy_) {
+        return;
+    }
+
     ComPtr<ID3D11Texture2D> desktop_texture;
-    hr = desktop_resource.As(&desktop_texture);
+    HRESULT hr = resource.As(&desktop_texture);
     if (FAILED(hr)) {
         frame_guard.release();
         handle_failure("querying the desktop texture", hr);
-        return false;
+        return;
     }
 
     D3D11_TEXTURE2D_DESC desktop_desc{};
@@ -323,14 +383,14 @@ bool ScreenCapture::grab(cv::Mat& out) {
         desktop_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
         spdlog::error("ScreenCapture: unsupported desktop format {}",
                       static_cast<int>(desktop_desc.Format));
-        return false;
+        return;
     }
 
     D3D11_BOX box{};
     if (!clip_to_desktop(region_, desktop_width_, desktop_height_, box)) {
         spdlog::error("ScreenCapture: region {} is outside the {}x{} primary monitor",
                       region_to_string(region_), desktop_width_, desktop_height_);
-        return false;
+        return;
     }
     const UINT width = box.right - box.left;
     const UINT height = box.bottom - box.top;
@@ -341,24 +401,102 @@ bool ScreenCapture::grab(cv::Mat& out) {
         clip_warning_logged_ = true;
     }
 
+    if (!force_copy_) {
+        bool touched = false;
+        hr = region_touched(info, box, touched);
+        if (FAILED(hr)) {
+            frame_guard.release();
+            handle_failure("reading the frame's changed rectangles", hr);
+            return;
+        }
+        if (!touched) {
+            return;  // everything that changed is outside the capture region
+        }
+    }
+
     if (!ensure_staging_texture(width, height, desktop_desc.Format)) {
-        return false;  // handle_failure logged it; the guard still releases the frame.
+        return;  // handle_failure logged it; the guard still releases the frame.
     }
 
     context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, desktop_texture.Get(), 0, &box);
-    // The copy is queued; release the frame now so DXGI can produce the next one.
+    if (!delivery_due(acquired_at)) {
+        // The FPS cap holds this frame back, so no Map follows right away to
+        // push the copy to the GPU: submit it before the frame is released.
+        context_->Flush();
+    }
+    // Release the frame now so DXGI can produce the next one.
     frame_guard.release();
+    staged_pending_ = true;
+    force_copy_ = false;
+}
+
+HRESULT ScreenCapture::region_touched(const DXGI_OUTDUPL_FRAME_INFO& info, const D3D11_BOX& box,
+                                      bool& touched) {
+    touched = false;
+    if (info.TotalMetadataBufferSize == 0) {
+        // The image changed (the caller checked LastPresentTime) but nothing
+        // says where: assume the region changed.
+        touched = true;
+        return S_OK;
+    }
+
+    if (metadata_.size() < info.TotalMetadataBufferSize) {
+        metadata_.resize(info.TotalMetadataBufferSize);
+    }
+    const UINT capacity = static_cast<UINT>(metadata_.size());
+    // The two lists are read into the same buffer one after the other; each
+    // fits, since TotalMetadataBufferSize covers both.
+    UINT used = 0;
+
+    // A move changes the pixels at its destination. An area it uncovers is
+    // reported as a dirty rectangle.
+    HRESULT hr = duplication_->GetFrameMoveRects(
+        capacity, reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(metadata_.data()), &used);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(metadata_.data());
+    const auto* moves_end = moves + used / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+    if (std::any_of(moves, moves_end, [&box](const DXGI_OUTDUPL_MOVE_RECT& move) {
+            return overlaps(move.DestinationRect, box);
+        })) {
+        touched = true;
+        return S_OK;
+    }
+
+    hr = duplication_->GetFrameDirtyRects(capacity, reinterpret_cast<RECT*>(metadata_.data()),
+                                          &used);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    const auto* dirty = reinterpret_cast<const RECT*>(metadata_.data());
+    const auto* dirty_end = dirty + used / sizeof(RECT);
+    touched = std::any_of(dirty, dirty_end,
+                          [&box](const RECT& rect) { return overlaps(rect, box); });
+    return S_OK;
+}
+
+bool ScreenCapture::deliver_staged(cv::Mat& out, double wait_ms, Clock::time_point copy_start) {
+    if (!staged_pending_ || !delivery_due(copy_start)) {
+        return false;
+    }
+    // Not retried if anything below fails: retrying would fail the same way,
+    // and with the timeout at 0 while a frame is due, a caller looping on
+    // grab() would spin. On failure the next acquired frame is copied instead.
+    staged_pending_ = false;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    hr = context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    const HRESULT hr = context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) {
-        handle_failure("ID3D11DeviceContext::Map", hr);
+        handle_failure("ID3D11DeviceContext::Map", hr);  // initialize() sets force_copy_
         return false;
     }
 
+    D3D11_TEXTURE2D_DESC desc{};
+    staging_->GetDesc(&desc);
     bool ok = true;
     try {
-        const cv::Mat bgra(static_cast<int>(height), static_cast<int>(width), CV_8UC4,
+        const cv::Mat bgra(static_cast<int>(desc.Height), static_cast<int>(desc.Width), CV_8UC4,
                            mapped.pData, mapped.RowPitch);
         cv::cvtColor(bgra, out, cv::COLOR_BGRA2BGR);
     } catch (const cv::Exception& e) {
@@ -368,12 +506,13 @@ bool ScreenCapture::grab(cv::Mat& out) {
     context_->Unmap(staging_.Get(), 0);
 
     if (!ok) {
+        force_copy_ = true;
         return false;
     }
 
-    last_capture_ms_ =
-        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    record_latency(last_capture_ms_);
+    wait_ms_.add(wait_ms);
+    copy_ms_.add(to_ms(Clock::now() - copy_start));
+    schedule_next_delivery(copy_start);
     ++frame_count_;
     return true;
 }
@@ -392,26 +531,88 @@ void ScreenCapture::set_region(const CaptureRegion& region) {
 
     region_ = region;
     clip_warning_logged_ = false;
-    // The staging texture is recreated at the new size by the next grab().
+    // The staging texture is recreated at the new size by the next grab(). A
+    // frame held back for the old region is dropped, and the next frame is
+    // delivered even if nothing in the new region changed.
     staging_.Reset();
+    staged_pending_ = false;
+    force_copy_ = true;
     spdlog::info("ScreenCapture: region set to {}", region_to_string(region_));
 }
 
-void ScreenCapture::record_latency(double ms) {
-    latency_history_[latency_pos_] = ms;
-    latency_pos_ = (latency_pos_ + 1) % kLatencyHistory;
-    latency_count_ = std::min(latency_count_ + 1, kLatencyHistory);
+void ScreenCapture::set_max_fps(double fps) {
+    if (!(fps == 0.0 || (std::isfinite(fps) && fps >= kMinMaxFps))) {
+        throw std::invalid_argument(
+            "ScreenCapture: max FPS must be 0 (no cap) or a finite number >= " +
+            std::to_string(kMinMaxFps) + ", got " + std::to_string(fps));
+    }
+    if (fps == 0.0) {
+        min_frame_interval_ = Clock::duration::zero();
+        spdlog::info("ScreenCapture: no frame-rate cap");
+    } else {
+        min_frame_interval_ =
+            std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / fps));
+        spdlog::info("ScreenCapture: delivering at most {:g} frames a second", fps);
+    }
+    next_delivery_ = Clock::time_point{};
 }
 
-double ScreenCapture::get_avg_latency_ms() const {
-    if (latency_count_ == 0) {
+ScreenCapture::Clock::time_point ScreenCapture::delivery_due_at() const {
+    // Frames arrive only at the monitor's refresh boundaries, with some jitter.
+    // Letting one go up to a quarter interval early keeps a monitor that runs
+    // at (or just above) the cap from dropping frames that arrive a fraction
+    // of a millisecond before their slot.
+    return next_delivery_ - min_frame_interval_ / 4;
+}
+
+bool ScreenCapture::delivery_due(Clock::time_point now) const {
+    return min_frame_interval_ == Clock::duration::zero() || now >= delivery_due_at();
+}
+
+void ScreenCapture::schedule_next_delivery(Clock::time_point now) {
+    if (min_frame_interval_ == Clock::duration::zero()) {
+        return;
+    }
+    // Advance by a fixed step rather than restarting from `now`: frames only
+    // come at refresh boundaries, so timing each interval from the last
+    // delivery would settle below the cap (48 FPS instead of 60 on a 144 Hz
+    // monitor).
+    next_delivery_ += min_frame_interval_;
+    if (next_delivery_ <= now) {
+        // Fell behind (the screen was static, or frames come slower than the
+        // cap): start again from now rather than catching up with a burst.
+        next_delivery_ = now + min_frame_interval_;
+    }
+}
+
+UINT ScreenCapture::acquire_timeout_ms(Clock::time_point now) const {
+    if (!staged_pending_) {
+        return timeout_ms_;
+    }
+    if (delivery_due(now)) {
+        return 0;  // only pick up a newer frame if one is already waiting
+    }
+    const auto until_due =
+        std::chrono::ceil<std::chrono::milliseconds>(delivery_due_at() - now).count();
+    return static_cast<UINT>(std::min<std::chrono::milliseconds::rep>(until_due, timeout_ms_));
+}
+
+void ScreenCapture::RollingMean::add(double value) {
+    last_ = value;
+    values_[pos_] = value;
+    pos_ = (pos_ + 1) % kHistory;
+    count_ = std::min(count_ + 1, kHistory);
+}
+
+double ScreenCapture::RollingMean::mean() const {
+    if (count_ == 0) {
         return 0.0;
     }
     double sum = 0.0;
-    for (std::size_t i = 0; i < latency_count_; ++i) {
-        sum += latency_history_[i];
+    for (std::size_t i = 0; i < count_; ++i) {
+        sum += values_[i];
     }
-    return sum / static_cast<double>(latency_count_);
+    return sum / static_cast<double>(count_);
 }
 
 double ScreenCapture::get_fps(double elapsed_seconds) const {

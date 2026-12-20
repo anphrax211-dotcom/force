@@ -72,7 +72,4 @@ target_link_libraries(screen_capture
 
 # --- Test harness -----------------------------------------------------------
 add_executable(capture_test src/main.cpp)
-target_link_libraries(capture_test PRIVATE
-    screen_capture
-    winmm        # timeBeginPeriod, for accurate sleep_for pacing
-)
+target_link_libraries(capture_test PRIVATE screen_capture)
